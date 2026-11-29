@@ -143,9 +143,6 @@ static int do_report_event(void __user *arg)
 
 static int do_set_sepolicy(void __user *arg)
 {
-#ifdef CONFIG_KSU_LEGACY_4_19
-    return -EOPNOTSUPP;
-#else
     struct ksu_set_sepolicy_cmd cmd;
 
     if (copy_from_user(&cmd, arg, sizeof(cmd))) {
@@ -153,7 +150,6 @@ static int do_set_sepolicy(void __user *arg)
     }
 
     return handle_sepolicy((void __user *)cmd.data, cmd.data_len);
-#endif
 }
 
 static int do_check_safemode(void __user *arg)

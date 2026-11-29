@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/lockdep.h>
+#include <linux/mutex.h>
 #include <linux/err.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -30,6 +31,8 @@ extern int avc_ss_reset(u32 seqno);
 extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
 #endif
 #ifdef CONFIG_KSU_LEGACY_4_19
+static DEFINE_MUTEX(legacy_sepolicy_mutex);
+
 static struct policydb *clone_legacy_policydb(struct selinux_state *state)
 {
     static const size_t config_offset = 20;
@@ -109,6 +112,44 @@ static void reset_avc_cache(u32 seqno)
 #endif
 }
 
+#ifdef CONFIG_KSU_LEGACY_4_19
+/* Caller must hold legacy_sepolicy_mutex. Takes ownership of db on success. */
+static int install_legacy_policydb(struct selinux_state *state, struct policydb *db)
+{
+    struct selinux_ss *ss = READ_ONCE(state->ss);
+    struct policydb *old_db;
+    u32 seqno;
+
+    if (!ss) {
+        pr_err("legacy SELinux: security server is unavailable\n");
+        return -EINVAL;
+    }
+
+    /* Keep selinuxfs policy reads safely overprovisioned for the new symbols. */
+    db->len += PAGE_SIZE;
+
+    old_db = kmalloc(sizeof(*old_db), GFP_KERNEL);
+    if (!old_db) {
+        pr_err("legacy SELinux: cannot allocate old policy holder\n");
+        return -ENOMEM;
+    }
+
+    write_lock_irq(&ss->policy_rwlock);
+    memcpy(old_db, &ss->policydb, sizeof(*old_db));
+    memcpy(&ss->policydb, db, sizeof(*db));
+    seqno = ++ss->latest_granting;
+    write_unlock_irq(&ss->policy_rwlock);
+
+    /* Ownership of the cloned policydb internals moved into ss->policydb. */
+    kfree(db);
+    policydb_destroy(old_db);
+    kfree(old_db);
+
+    reset_avc_cache(seqno);
+    return 0;
+}
+#endif
+
 void apply_kernelsu_rules()
 {
 #define KSU_DUMP_PDB(label, p)                                                                                         \
@@ -118,10 +159,9 @@ void apply_kernelsu_rules()
 
     struct policydb *db;
 #ifdef CONFIG_KSU_LEGACY_4_19
-    struct policydb *old_db;
     struct selinux_state *state;
     struct selinux_ss *ss;
-    u32 seqno;
+    int ret;
 #else
     struct selinux_policy *pol, *old_pol = selinux_state.policy;
 #endif
@@ -143,6 +183,8 @@ void apply_kernelsu_rules()
         return;
     }
 
+    mutex_lock(&legacy_sepolicy_mutex);
+
     pr_err("KSU: state=%px ss=%px policydb=%px\n", state, ss, &ss->policydb);
 
     print_hex_dump(KERN_ERR, "KSU policydb raw: ", DUMP_PREFIX_OFFSET, 16, 8, &ss->policydb, 0x60, false);
@@ -152,12 +194,12 @@ void apply_kernelsu_rules()
     db = clone_legacy_policydb(state);
     if (IS_ERR(db)) {
         pr_err("legacy SELinux: clone failed: %ld\n", PTR_ERR(db));
-        return;
+        goto out_unlock_legacy;
     }
 
     if (!db) {
         pr_err("legacy SELinux: clone returned NULL\n");
-        return;
+        goto out_unlock_legacy;
     }
 
     KSU_DUMP_PDB("clone", db);
@@ -282,33 +324,22 @@ void apply_kernelsu_rules()
     ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
 
 #ifdef CONFIG_KSU_LEGACY_4_19
-    /* Keep selinuxfs policy reads safely overprovisioned for the new symbols. */
-    db->len += PAGE_SIZE;
-    old_db = kmalloc(sizeof(*old_db), GFP_KERNEL);
-    if (!old_db) {
-        pr_err("legacy SELinux: cannot allocate old policy holder\n");
+    ret = install_legacy_policydb(state, db);
+    if (ret) {
+        pr_err("legacy SELinux: install failed: %d\n", ret);
         policydb_destroy(db);
         kfree(db);
-        return;
+    } else {
+        pr_info("legacy SELinux: KernelSU policy applied in place\n");
     }
-
-    write_lock_irq(&ss->policy_rwlock);
-    memcpy(old_db, &ss->policydb, sizeof(*old_db));
-    memcpy(&ss->policydb, db, sizeof(*db));
-    seqno = ++ss->latest_granting;
-    write_unlock_irq(&ss->policy_rwlock);
-
-    /* Ownership of the cloned policydb internals moved into ss->policydb. */
-    kfree(db);
-    policydb_destroy(old_db);
-    kfree(old_db);
-    reset_avc_cache(seqno);
-    pr_info("legacy SELinux: KernelSU policy applied in place\n");
-    return;
+    goto out_unlock_legacy;
 
 legacy_rules_failed:
     policydb_destroy(db);
     kfree(db);
+out_unlock_legacy:
+    mutex_unlock(&legacy_sepolicy_mutex);
+    return;
 #else
     rcu_assign_pointer(selinux_state.policy, pol);
     synchronize_rcu();
@@ -320,7 +351,6 @@ out_unlock:
 #endif
 }
 
-#ifndef CONFIG_KSU_LEGACY_4_19
 #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
 #define KSU_SEPOLICY_MAX_ARGS 5
 
@@ -588,7 +618,11 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
 
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
+#ifdef CONFIG_KSU_LEGACY_4_19
+    struct selinux_state *state;
+#else
     struct selinux_policy *pol, *old_pol;
+#endif
     struct policydb *db;
     struct sepol_batch_cursor cursor;
     u8 *payload;
@@ -618,6 +652,23 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
         pr_info("SELinux permissive or disabled when handle policy!\n");
     }
 
+#ifdef CONFIG_KSU_LEGACY_4_19
+    mutex_lock(&legacy_sepolicy_mutex);
+
+    state = ksu_get_selinux_state();
+    if (!state) {
+        ret = -EINVAL;
+        pr_err("legacy SELinux: active state is unavailable\n");
+        goto out_unlock;
+    }
+
+    db = clone_legacy_policydb(state);
+    if (IS_ERR(db)) {
+        ret = PTR_ERR(db);
+        pr_err("legacy SELinux: clone failed: %d\n", ret);
+        goto out_unlock;
+    }
+#else
     mutex_lock(&selinux_state.policy_mutex);
 
     old_pol = selinux_state.policy;
@@ -628,6 +679,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
         goto out_unlock;
     }
     db = &pol->policydb;
+#endif
 
     cursor.cur = payload;
     cursor.end = payload + (size_t)data_len;
@@ -671,21 +723,37 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
         cmd_index++;
     }
 
+#ifdef CONFIG_KSU_LEGACY_4_19
+    ret = install_legacy_policydb(state, db);
+    if (ret) {
+        pr_err("legacy SELinux: install failed: %d\n", ret);
+        goto out_drop_new_policy;
+    }
+#else
     rcu_assign_pointer(selinux_state.policy, pol);
     synchronize_rcu();
     ksu_destroy_sepolicy(old_pol);
 
     reset_avc_cache();
+#endif
     ret = success_cmd_count;
     goto out_unlock;
 
 out_drop_new_policy:
+#ifdef CONFIG_KSU_LEGACY_4_19
+    policydb_destroy(db);
+    kfree(db);
+#else
     ksu_destroy_sepolicy(pol);
+#endif
 out_unlock:
+#ifdef CONFIG_KSU_LEGACY_4_19
+    mutex_unlock(&legacy_sepolicy_mutex);
+#else
     mutex_unlock(&selinux_state.policy_mutex);
+#endif
 out_free:
     kvfree(payload);
 
     return ret;
 }
-#endif
