@@ -636,9 +636,6 @@ static int add_try_umount(void __user *arg)
 
 static int do_set_init_pgrp(void __user *arg)
 {
-#ifdef CONFIG_KSU_LEGACY_4_19
-    return -EOPNOTSUPP;
-#else
     int err;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
     struct pid *pids[PIDTYPE_MAX] = { 0 };
@@ -668,7 +665,6 @@ out:
 #endif
 
     return err;
-#endif
 }
 
 static int do_get_sulog_fd(void __user *arg)
