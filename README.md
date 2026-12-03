@@ -68,7 +68,7 @@ Build caches, OEM modules, full runtime kallsyms dumps and device-specific
 logs are intentionally excluded from this public-source copy.
 
 ## Prebuilt artifacts
-check the ci
+Check releases for close to stable experience and check the actions for a buggy and sometimes even broken experience.
 
 ## Build prerequisites
 
