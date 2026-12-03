@@ -33,6 +33,15 @@ extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
 #ifdef CONFIG_KSU_LEGACY_4_19
 static DEFINE_MUTEX(legacy_sepolicy_mutex);
 
+/*
+ * security_read_policy() sizes its buffer from policydb.len, but 4.19's
+ * policydb_write()/put_entry() does not bounds-check. KernelSU appends
+ * symbols/rules to the cloned policy without updating policydb.len, so keep
+ * a generous reserve so the next serialization (our next clone or a read of
+ * /sys/fs/selinux/policy) cannot write past that buffer.
+ */
+#define LEGACY_POLICY_SIZE_RESERVE (64 * 1024)
+
 static struct policydb *clone_legacy_policydb(struct selinux_state *state)
 {
     static const size_t config_offset = 20;
@@ -49,7 +58,12 @@ static struct policydb *clone_legacy_policydb(struct selinux_state *state)
         return ERR_PTR(ret);
     }
 
-    /* policydb_write() omits these Android vendor flags on 4.19. */
+    /*
+     * Several 4.19 vendor kernels (including the shipped ruby image, which is
+     * newer than this tree) omit these Android vendor flags when writing a
+     * policy. Preserve them across the clone defensively; on kernels where
+     * policydb_write() already emits them this is a no-op.
+     */
     if (len >= config_offset + sizeof(u32)) {
         u32 *config = data + config_offset;
         struct policydb *active = &state->ss->policydb;
@@ -113,8 +127,17 @@ static void reset_avc_cache(u32 seqno)
 }
 
 #ifdef CONFIG_KSU_LEGACY_4_19
-/* Caller must hold legacy_sepolicy_mutex. Takes ownership of db on success. */
-static int install_legacy_policydb(struct selinux_state *state, struct policydb *db)
+/*
+ * Caller must hold legacy_sepolicy_mutex. Takes ownership of db on success.
+ *
+ * Only ss->policydb is swapped; ss->sidtab and ss->map are reused on purpose.
+ * That is valid because the clone is deserialized from the live policy (same
+ * symbol values) and KernelSU only appends new types/symbols, never new
+ * classes or permissions, so the SID table and the class/perm mapping built
+ * at policy load stay consistent. Rebuilding those would be required before
+ * adding classes or permissions here.
+ */
+static int install_legacy_policydb(struct selinux_state *state, struct policydb *db, size_t reserve)
 {
     struct selinux_ss *ss = READ_ONCE(state->ss);
     struct policydb *old_db;
@@ -125,8 +148,14 @@ static int install_legacy_policydb(struct selinux_state *state, struct policydb 
         return -EINVAL;
     }
 
-    /* Keep selinuxfs policy reads safely overprovisioned for the new symbols. */
-    db->len += PAGE_SIZE;
+    /*
+     * Keep selinuxfs policy reads safely overprovisioned for the symbols and
+     * rules added since the last clone (see LEGACY_POLICY_SIZE_RESERVE).
+     */
+    if (reserve > (size_t)-1 - db->len)
+        db->len = (size_t)-1;
+    else
+        db->len += reserve;
 
     old_db = kmalloc(sizeof(*old_db), GFP_KERNEL);
     if (!old_db) {
@@ -152,15 +181,19 @@ static int install_legacy_policydb(struct selinux_state *state, struct policydb 
 
 void apply_kernelsu_rules()
 {
+#ifdef CONFIG_KSU_DEBUG
 #define KSU_DUMP_PDB(label, p)                                                                                         \
     pr_err("KSU %s: db=%px p_types=%px table=%px nprim=%u "                                                            \
-           "policyvers=%d len=%u\n",                                                                                   \
+           "policyvers=%d len=%zu\n",                                                                                  \
            label, p, &(p)->p_types, (p)->p_types.table, (p)->p_types.nprim, (p)->policyvers, (p)->len)
+#endif
 
     struct policydb *db;
 #ifdef CONFIG_KSU_LEGACY_4_19
     struct selinux_state *state;
+#ifdef CONFIG_KSU_DEBUG
     struct selinux_ss *ss;
+#endif
     int ret;
 #else
     struct selinux_policy *pol, *old_pol = selinux_state.policy;
@@ -177,19 +210,16 @@ void apply_kernelsu_rules()
         return;
     }
 
-    ss = READ_ONCE(state->ss);
-    if (!ss) {
-        pr_err("legacy SELinux: security server is unavailable\n");
-        return;
-    }
-
     mutex_lock(&legacy_sepolicy_mutex);
 
-    pr_err("KSU: state=%px ss=%px policydb=%px\n", state, ss, &ss->policydb);
-
-    print_hex_dump(KERN_ERR, "KSU policydb raw: ", DUMP_PREFIX_OFFSET, 16, 8, &ss->policydb, 0x60, false);
-
-    KSU_DUMP_PDB("live", &ss->policydb);
+#ifdef CONFIG_KSU_DEBUG
+    ss = READ_ONCE(state->ss);
+    pr_err("KSU: state=%px ss=%px policydb=%px\n", state, ss, ss ? &ss->policydb : NULL);
+    if (ss) {
+        print_hex_dump(KERN_ERR, "KSU policydb raw: ", DUMP_PREFIX_OFFSET, 16, 8, &ss->policydb, 0x60, false);
+        KSU_DUMP_PDB("live", &ss->policydb);
+    }
+#endif
 
     db = clone_legacy_policydb(state);
     if (IS_ERR(db)) {
@@ -197,12 +227,9 @@ void apply_kernelsu_rules()
         goto out_unlock_legacy;
     }
 
-    if (!db) {
-        pr_err("legacy SELinux: clone returned NULL\n");
-        goto out_unlock_legacy;
-    }
-
+#ifdef CONFIG_KSU_DEBUG
     KSU_DUMP_PDB("clone", db);
+#endif
 #else
     mutex_lock(&selinux_state.policy_mutex);
     backup_sepolicy =
@@ -324,7 +351,7 @@ void apply_kernelsu_rules()
     ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
 
 #ifdef CONFIG_KSU_LEGACY_4_19
-    ret = install_legacy_policydb(state, db);
+    ret = install_legacy_policydb(state, db, LEGACY_POLICY_SIZE_RESERVE);
     if (ret) {
         pr_err("legacy SELinux: install failed: %d\n", ret);
         policydb_destroy(db);
@@ -724,7 +751,13 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     }
 
 #ifdef CONFIG_KSU_LEGACY_4_19
-    ret = install_legacy_policydb(state, db);
+    /*
+     * The batch payload bounds the string data added to the policy; twice the
+     * payload plus the fixed margin also absorbs per-rule/per-symbol overhead.
+     * This keeps the next security_read_policy() buffer large enough for
+     * policydb_write().
+     */
+    ret = install_legacy_policydb(state, db, 2 * (size_t)data_len + LEGACY_POLICY_SIZE_RESERVE);
     if (ret) {
         pr_err("legacy SELinux: install failed: %d\n", ret);
         goto out_drop_new_policy;
