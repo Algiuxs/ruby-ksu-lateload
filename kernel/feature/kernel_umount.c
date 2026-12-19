@@ -9,6 +9,10 @@
 #include <linux/path.h>
 #include <linux/printk.h>
 #include <linux/types.h>
+#ifdef CONFIG_KSU_LEGACY_4_19
+#include <linux/syscalls.h>
+#include <linux/uaccess.h>
+#endif
 
 #include "feature/kernel_umount.h"
 #include "klog.h" // IWYU pragma: keep
@@ -41,6 +45,30 @@ static const struct ksu_feature_handler kernel_umount_handler = {
     .set_handler = kernel_umount_feature_set,
 };
 
+#ifdef CONFIG_KSU_LEGACY_4_19
+/*
+ * Linux 4.19 has no path_umount(). ksys_umount() performs the same
+ * mountpoint lookup, root-mount check and locking; it only expects the
+ * name argument to live in user memory, so widen the address limit while
+ * it copies the path. The list entries are always absolute paths, and the
+ * current task is the zygote child whose mount namespace we want to
+ * change.
+ */
+static void try_umount(const char *mnt, int flags)
+{
+    mm_segment_t old_fs;
+    int err;
+
+    old_fs = get_fs();
+    set_fs(KERNEL_DS);
+    err = ksys_umount((char __user *)mnt, flags);
+    set_fs(old_fs);
+
+    if (err) {
+        pr_info("umount %s failed: %d\n", mnt, err);
+    }
+}
+#else
 extern int path_umount(struct path *path, int flags);
 
 static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)
@@ -67,6 +95,7 @@ static void try_umount(const char *mnt, int flags)
 
     ksu_umount_mnt(mnt, &path, flags);
 }
+#endif
 
 struct umount_tw {
     struct callback_head cb;

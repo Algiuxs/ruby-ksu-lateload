@@ -2,6 +2,9 @@
 #include "infra/symbol_resolver.h"
 #include "linux/jump_label.h"
 #include "selinux/sepolicy.h"
+#ifdef CONFIG_KSU_LEGACY_4_19
+#include "selinux/selinux.h"
+#endif
 #include <linux/cred.h>
 #include <linux/cpu.h>
 #include <linux/memory.h>
@@ -75,7 +78,24 @@ static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct co
                                             struct extended_perms *xperms) = NULL;
 #else
 static struct selinux_state fake_state;
+#ifdef CONFIG_KSU_LEGACY_4_19
+static struct selinux_ss fake_ss;
 #endif
+#endif
+
+static int ksu_selinux_avc_has_perm(u32 ssid, u32 tsid, u16 tclass, u32 requested, struct common_audit_data *ad)
+{
+#ifdef CONFIG_KSU_LEGACY_4_19
+    struct selinux_state *state = ksu_get_selinux_state();
+
+    if (!state)
+        return -ENOSYS;
+
+    return avc_has_perm(state, ssid, tsid, tclass, requested, ad);
+#else
+    return avc_has_perm(&selinux_state, ssid, tsid, tclass, requested, ad);
+#endif
+}
 
 static write_op_fn *context_write, *access_write;
 static write_op_fn orig_context_write, orig_access_write;
@@ -110,8 +130,8 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
         goto out;
     }
 #else
-    length = avc_has_perm(&selinux_state, current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY,
-                          SECURITY__CHECK_CONTEXT, NULL);
+    length =
+        ksu_selinux_avc_has_perm(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
     if (length)
         goto out;
 
@@ -147,7 +167,7 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
     length = avc_has_perm(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
 #else
     length =
-        avc_has_perm(&selinux_state, current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+        ksu_selinux_avc_has_perm(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
 #endif
     if (length)
         goto out;
@@ -217,7 +237,7 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
     error = avc_has_perm(mysid, mysid, SECCLASS_PROCESS, PROCESS__SETCURRENT, NULL);
 #else
-    error = avc_has_perm(&selinux_state, mysid, mysid, SECCLASS_PROCESS, PROCESS__SETCURRENT, NULL);
+    error = ksu_selinux_avc_has_perm(mysid, mysid, SECCLASS_PROCESS, PROCESS__SETCURRENT, NULL);
 #endif
     if (error) {
         return error;
@@ -247,15 +267,33 @@ static struct page *fake_status = NULL;
 
 static void initialize_fake_status()
 {
-    mutex_lock(&selinux_state.status_lock);
+#ifdef CONFIG_KSU_LEGACY_4_19
+    struct selinux_state *state = ksu_get_selinux_state();
+    struct page *status_page;
+    struct mutex *status_lock;
+
+    if (!state || !state->ss)
+        return;
+
+    /* The status page is allocated lazily by selinuxfs; force it now. */
+    selinux_kernel_status_page(state);
+
+    status_page = state->ss->status_page;
+    status_lock = &state->ss->status_lock;
+#else
+    struct page *status_page = selinux_state.status_page;
+    struct mutex *status_lock = &selinux_state.status_lock;
+#endif
+
+    mutex_lock(status_lock);
     if (fake_status)
         goto out;
-    if (!selinux_state.status_page) {
+    if (!status_page) {
         pr_warn("initialize_fake_status: status_page not exist\n");
         goto out;
     }
 
-    struct selinux_kernel_status *status = page_address(selinux_state.status_page);
+    struct selinux_kernel_status *status = page_address(status_page);
     if (!status->enforcing && !ksu_late_loaded) {
         pr_warn("initialize_fake_status: skip not enforcing\n");
         goto out;
@@ -282,18 +320,25 @@ static void initialize_fake_status()
             new_status->policyload, new_status->enforcing);
 
 out:
-    mutex_unlock(&selinux_state.status_lock);
+    mutex_unlock(status_lock);
 }
 
 typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
 static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
 static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
-    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
+#ifdef CONFIG_KSU_LEGACY_4_19
+    struct selinux_state *state = ksu_get_selinux_state();
+    struct mutex *status_lock = (state && state->ss) ? &state->ss->status_lock : NULL;
+#else
+    struct mutex *status_lock = &selinux_state.status_lock;
+#endif
+
+    if (likely(status_lock && current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
         void *data;
-        mutex_lock(&selinux_state.status_lock);
+        mutex_lock(status_lock);
         data = fake_status;
-        mutex_unlock(&selinux_state.status_lock);
+        mutex_unlock(status_lock);
         if (data) {
             filp->private_data = data;
             return 0;
@@ -313,10 +358,17 @@ static int ksu_selinux_hide_enable()
 {
     int ret;
     pr_info("selinux_hide: init selinux hide\n");
+#ifdef CONFIG_KSU_LEGACY_4_19
+    if (!backup_sepolicy_legacy) {
+        pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
+        return -EAGAIN;
+    }
+#else
     if (!backup_sepolicy) {
         pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
         return -EAGAIN;
     }
+#endif
     selinux_write_op = find_kernel_symbol_exact("write_op");
     if (!selinux_write_op) {
         pr_err("selinux_hide: no write_op found!\n");
@@ -334,8 +386,22 @@ static int ksu_selinux_hide_enable()
         pr_warn("context_struct_compute_av not found!\n");
     }
 #else
+#ifdef CONFIG_KSU_LEGACY_4_19
+    if (!ksu_get_selinux_state()) {
+        pr_err("selinux_hide: active SELinux state is unavailable\n");
+        goto unhook;
+    }
+    memset(&fake_state, 0, sizeof(fake_state));
+    memset(&fake_ss, 0, sizeof(fake_ss));
+    rwlock_init(&fake_ss.policy_rwlock);
+    fake_ss.policydb = backup_sepolicy_legacy->policydb;
+    fake_ss.sidtab = backup_sepolicy_legacy->sidtab;
+    fake_state.initialized = true;
+    fake_state.ss = &fake_ss;
+#else
     fake_state.initialized = true;
     fake_state.policy = backup_sepolicy;
+#endif
 #endif
 
     context_write = &selinux_write_op[SEL_CONTEXT];
@@ -506,16 +572,37 @@ void __exit ksu_selinux_hide_exit()
     }
     mutex_unlock(&selinux_hide_mutex);
     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+#ifdef CONFIG_KSU_LEGACY_4_19
+    {
+        struct selinux_state *state = ksu_get_selinux_state();
+        struct mutex *status_lock = (state && state->ss) ? &state->ss->status_lock : NULL;
+
+        if (status_lock)
+            mutex_lock(status_lock);
+        if (fake_status)
+            __free_page(fake_status);
+        fake_status = NULL;
+        if (status_lock)
+            mutex_unlock(status_lock);
+    }
+#else
     mutex_lock(&selinux_state.status_lock);
     if (fake_status)
         __free_page(fake_status);
     fake_status = NULL;
     mutex_unlock(&selinux_state.status_lock);
+#endif
 }
 
 void ksu_selinux_hide_drop_backup_if_unused()
 {
     mutex_lock(&selinux_hide_mutex);
+#ifdef CONFIG_KSU_LEGACY_4_19
+    if (!ksu_selinux_hide_running && backup_sepolicy_legacy) {
+        pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
+        ksu_destroy_legacy_backup_sepolicy();
+    }
+#else
     if (!ksu_selinux_hide_running && backup_sepolicy) {
         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
         sidtab_destroy(backup_sepolicy->sidtab);
@@ -523,6 +610,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
         ksu_destroy_sepolicy(backup_sepolicy);
         backup_sepolicy = NULL;
     }
+#endif
     mutex_unlock(&selinux_hide_mutex);
 }
 

@@ -177,6 +177,70 @@ static int install_legacy_policydb(struct selinux_state *state, struct policydb 
     reset_avc_cache(seqno);
     return 0;
 }
+
+struct ksu_legacy_sepolicy *backup_sepolicy_legacy;
+
+int ksu_create_legacy_backup_sepolicy(struct selinux_state *state)
+{
+    struct policydb *db;
+    struct ksu_legacy_sepolicy *bp;
+    int ret;
+
+    if (backup_sepolicy_legacy)
+        return 0;
+
+    db = clone_legacy_policydb(state);
+    if (IS_ERR(db)) {
+        ret = PTR_ERR(db);
+        pr_err("legacy SELinux: cannot clone backup policy: %d\n", ret);
+        return ret;
+    }
+
+    bp = kzalloc(sizeof(*bp), GFP_KERNEL);
+    if (!bp) {
+        policydb_destroy(db);
+        kfree(db);
+        return -ENOMEM;
+    }
+
+    /* Move ownership of the cloned policydb internals into the backup. */
+    bp->policydb = *db;
+    kfree(db);
+
+    bp->sidtab = kzalloc(sizeof(*bp->sidtab), GFP_KERNEL);
+    if (!bp->sidtab) {
+        policydb_destroy(&bp->policydb);
+        kfree(bp);
+        return -ENOMEM;
+    }
+
+    ret = policydb_load_isids(&bp->policydb, bp->sidtab);
+    if (ret) {
+        pr_err("legacy SELinux: cannot load backup sidtab: %d\n", ret);
+        kfree(bp->sidtab);
+        policydb_destroy(&bp->policydb);
+        kfree(bp);
+        return ret;
+    }
+
+    backup_sepolicy_legacy = bp;
+    pr_info("legacy SELinux: backup sepolicy captured\n");
+    return 0;
+}
+
+void ksu_destroy_legacy_backup_sepolicy(void)
+{
+    struct ksu_legacy_sepolicy *bp = backup_sepolicy_legacy;
+
+    if (!bp)
+        return;
+
+    backup_sepolicy_legacy = NULL;
+    sidtab_destroy(bp->sidtab);
+    kfree(bp->sidtab);
+    policydb_destroy(&bp->policydb);
+    kfree(bp);
+}
 #endif
 
 void apply_kernelsu_rules()
@@ -220,6 +284,16 @@ void apply_kernelsu_rules()
         KSU_DUMP_PDB("live", &ss->policydb);
     }
 #endif
+
+    /*
+     * Capture the stock policy before installing KernelSU rules so
+     * selinux_hide can keep answering unprivileged queries with it.
+     */
+    if (!backup_sepolicy_legacy) {
+        ret = ksu_create_legacy_backup_sepolicy(state);
+        if (ret)
+            pr_warn("legacy SELinux: backup sepolicy unavailable: %d\n", ret);
+    }
 
     db = clone_legacy_policydb(state);
     if (IS_ERR(db)) {

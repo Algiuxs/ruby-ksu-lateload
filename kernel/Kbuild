@@ -1,8 +1,6 @@
 kernelsu-objs := core/init.o
 
-ifneq ($(CONFIG_KSU_LEGACY_4_19),y)
 kernelsu-objs += feature/kernel_umount.o
-endif
 kernelsu-objs += feature/sulog.o
 kernelsu-objs += feature/sucompat.o
 
@@ -61,9 +59,7 @@ ifneq ($(CONFIG_KSU_LEGACY_4_19),y)
 kernelsu-objs += feature/adb_root.o
 endif
 
-ifneq ($(CONFIG_KSU_LEGACY_4_19),y)
 kernelsu-objs += feature/selinux_hide.o
-endif
 
 ifeq ($(CONFIG_KSU_DISABLE_MANAGER),y)
 ccflags-y += -DCONFIG_KSU_DISABLE_MANAGER=1

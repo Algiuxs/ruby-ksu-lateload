@@ -9,6 +9,24 @@
 struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);
 
 void ksu_destroy_sepolicy(struct selinux_policy *orig);
+#else
+struct selinux_state;
+
+/*
+ * Linux 4.19 keeps the policy in struct selinux_ss (policydb + sidtab)
+ * instead of the newer struct selinux_policy.  Keep an unmodified clone of
+ * the live policy so selinux_hide can answer app queries with the stock
+ * policy after KernelSU rules have been installed.
+ */
+struct ksu_legacy_sepolicy {
+    struct policydb policydb;
+    struct sidtab *sidtab;
+};
+
+extern struct ksu_legacy_sepolicy *backup_sepolicy_legacy;
+
+int ksu_create_legacy_backup_sepolicy(struct selinux_state *state);
+void ksu_destroy_legacy_backup_sepolicy(void);
 #endif
 
 // Operation on types
